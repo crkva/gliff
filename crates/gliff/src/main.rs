@@ -69,7 +69,8 @@ struct Cli {
     /// delay, and the remote pointer drawn into the picture trails it.
     #[arg(long)]
     show_local_pointer: bool,
-    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused one.
+    /// Mirror the named remote output (e.g. `DP-1`) instead of the focused
+    /// one (which falls back to a headless output when no monitor is active).
     #[arg(long)]
     output: Option<String>,
     /// Hotkey that releases captured shortcuts and hands the keyboard back to
@@ -1963,13 +1964,15 @@ fn release_pressed_keys(ui: &App) {
     }
 }
 
-/// Record a local key event. Returns false when it should not be forwarded:
-/// an auto-repeat press (the remote compositor repeats on its own) or a
-/// release of a key whose press was never sent.
+/// Record a local key event. Returns false only for a release of a key whose
+/// press was never sent. Repeat presses are still forwarded; the worker drops
+/// them when connected to an older server that does not advertise
+/// `client-repeat`.
 fn track_key(ui: &App, code: u32, pressed: bool) -> bool {
     let mut keys = ui.pressed_keys.borrow_mut();
     if pressed {
-        keys.insert(code)
+        keys.insert(code);
+        true
     } else {
         keys.remove(&code)
     }

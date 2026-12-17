@@ -57,6 +57,9 @@ struct State {
     /// server fell back to 1-layout `us`); applied once `SetKeymap` supplies
     /// enough layouts.
     pending_layout: Option<u32>,
+    /// True when the client drives key repeat and the virtual keyboard's
+    /// keymap has auto-repeat disabled on every key.
+    disable_repeat: bool,
     pressed_keys: BTreeSet<u32>,
     pressed_buttons: BTreeSet<u32>,
     quit: bool,
@@ -130,10 +133,7 @@ fn run(
     let outputs = Outputs::bind(&globals, &qh)?;
     let seat = Seat::bind(&globals, &qh)?;
 
-    let keys = match &cfg.keymap {
-        Some(text) => KeyState::from_text(text)?,
-        None => KeyState::default_us()?,
-    };
+    let keys = KeyState::load(cfg.keymap.as_deref(), cfg.disable_repeat)?;
     let seat_proxy = seat.wl_seat()?.clone();
     let keyboard = kb_mgr.create_virtual_keyboard(&seat_proxy, &qh, ());
     let mut state = State {
@@ -153,6 +153,7 @@ fn run(
         binding: Binding::new((1, 1, 1, 0), (1, 1)),
         keys,
         pending_layout: None,
+        disable_repeat: cfg.disable_repeat,
         pressed_keys: BTreeSet::new(),
         pressed_buttons: BTreeSet::new(),
         quit: false,
@@ -303,14 +304,20 @@ impl LoopState for State {
         let t = now_ms();
         match cmd {
             InputCmd::Key { code, pressed } => {
-                if pressed {
-                    self.pressed_keys.insert(code);
+                if pressed && !self.pressed_keys.insert(code) && self.disable_repeat {
+                    // Client-driven repeat: bounce the virtual key directly
+                    // without re-running XKB state so held modifiers and locks
+                    // stay intact.
+                    self.keyboard.key(t, code, 0);
+                    self.keyboard.key(t, code, 1);
                 } else {
-                    self.pressed_keys.remove(&code);
-                }
-                self.keyboard.key(t, code, if pressed { 1 } else { 0 });
-                if let Some((dep, lat, lock, group)) = self.keys.update(code, pressed) {
-                    self.keyboard.modifiers(dep, lat, lock, group);
+                    if !pressed {
+                        self.pressed_keys.remove(&code);
+                    }
+                    self.keyboard.key(t, code, u32::from(pressed));
+                    if let Some((dep, lat, lock, group)) = self.keys.update(code, pressed) {
+                        self.keyboard.modifiers(dep, lat, lock, group);
+                    }
                 }
             }
             InputCmd::Motion { x, y } => {
@@ -363,8 +370,8 @@ impl LoopState for State {
                 self.pointer.axis_source(source);
                 self.pointer.frame();
             }
-            InputCmd::SetKeymap(text) if text == self.keys.text => {}
-            InputCmd::SetKeymap(text) => match KeyState::from_text(&text) {
+            InputCmd::SetKeymap(text) if self.keys.matches(&text) => {}
+            InputCmd::SetKeymap(text) => match KeyState::compile(&text, self.disable_repeat) {
                 Ok(mut ks) => {
                     let (mut dep, mut lat, mut lock, mut group) =
                         ks.carry_over(&self.keys, self.pressed_keys.iter().copied());
@@ -557,6 +564,7 @@ mod tests {
             pointer: ptr_mgr.create_virtual_pointer(Some(&seat_proxy), &qh, ()),
             keys: KeyState::default_us().unwrap(),
             pending_layout: None,
+            disable_repeat: false,
             pressed_keys: BTreeSet::new(),
             pressed_buttons: BTreeSet::new(),
             ptr_mgr,
@@ -726,5 +734,75 @@ mod tests {
         assert!(!b.on_done((2560, 1440, 2, 0)));
         assert!(b.on_done((2560, 1440, 2, 2)));
         assert!(b.on_done((2560, 1440, 1, 2)));
+    }
+
+    #[test]
+    fn client_driven_repeat_bounces_held_key_without_touching_xkb_locks() {
+        let (mut state, mut peer, _conn) = fake_state();
+        state.disable_repeat = true;
+        let id = state.keyboard.id().protocol_id();
+        const KEY_CAPSLOCK: u32 = 58;
+        state.on_cmd(InputCmd::Key {
+            code: KEY_CAPSLOCK,
+            pressed: true,
+        });
+        state.on_cmd(InputCmd::Key {
+            code: KEY_CAPSLOCK,
+            pressed: true,
+        });
+        state.on_cmd(InputCmd::Key {
+            code: KEY_CAPSLOCK,
+            pressed: false,
+        });
+        let reqs = requests(&mut peer);
+        let keys: Vec<_> = reqs
+            .iter()
+            .filter(|(_, op, args)| *op == 1 && args.len() == 3)
+            .map(|(obj, _, args)| (*obj, args[1], args[2] != 0))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (id, KEY_CAPSLOCK, true),
+                (id, KEY_CAPSLOCK, false),
+                (id, KEY_CAPSLOCK, true),
+                (id, KEY_CAPSLOCK, false),
+            ]
+        );
+        // Caps Lock toggled on once (press: depressed+locked, release: locked)
+        // and was not toggled back off by the synthetic repeat.
+        let caps = 1
+            << state
+                .keys
+                .keymap
+                .mod_get_index(xkbcommon::xkb::MOD_NAME_CAPS);
+        let mods: Vec<_> = reqs
+            .iter()
+            .filter(|(obj, op, args)| *obj == id && *op == 2 && args.len() == 4)
+            .map(|(_, _, args)| (args[0], args[2]))
+            .collect();
+        assert_eq!(mods, vec![(caps, caps), (0, caps)]);
+    }
+
+    #[test]
+    fn set_keymap_strips_repeat_and_skips_unchanged_raw_keymap() {
+        let (mut state, mut peer, _conn) = fake_state();
+        state.disable_repeat = true;
+        let text = crate::keymap_from_names(&crate::KeymapNames {
+            layout: "fr".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        state.on_cmd(InputCmd::SetKeymap(text.clone()));
+        let replaced_id = state.keyboard.id().protocol_id();
+        assert!(!state
+            .keys
+            .keymap
+            .key_repeats(xkbcommon::xkb::Keycode::new(39)));
+        // Sending the identical raw keymap again must be a no-op.
+        requests(&mut peer);
+        state.on_cmd(InputCmd::SetKeymap(text));
+        assert_eq!(state.keyboard.id().protocol_id(), replaced_id);
+        assert!(requests(&mut peer).is_empty());
     }
 }
