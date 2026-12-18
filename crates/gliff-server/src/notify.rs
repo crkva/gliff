@@ -29,9 +29,8 @@ const POLL: Duration = Duration::from_millis(100);
 /// is still open and newer than this window.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 
-/// Start the notification thread. Every report sent to the first sender
-/// becomes, or updates, one notification per job; a Cancel pressed on one
-/// arrives as the job's id on the receiver.
+/// Start the notification thread. Progress is shown per job, while failures
+/// can share a notification. Cancel arrives as the job's id on the receiver.
 pub fn start() -> (Sender<(u32, Progress)>, UnboundedReceiver<u32>) {
     let (report_tx, report_rx) = std::sync::mpsc::channel();
     let (cancel_tx, cancel_rx) = unbounded_channel();
@@ -144,12 +143,10 @@ impl Notes {
     /// The notification id to replace for this report, or `None` to skip it.
     fn slot_for(&mut self, job: u32, p: &Progress, now: Instant) -> Option<u32> {
         if self.silenced.contains(&job) {
-            if matches!(p.state, State::Failed(_)) {
+            if p.is_final() {
                 self.silenced.retain(|&j| j != job);
-            } else {
-                if p.is_final() {
-                    self.silenced.retain(|&j| j != job);
-                }
+            }
+            if !matches!(p.state, State::Failed(_)) {
                 return None;
             }
         }
@@ -171,24 +168,22 @@ impl Notes {
     }
 
     fn shown(&mut self, job: u32, note: u32, p: &Progress, now: Instant) {
+        if let State::Failed(err) = &p.state {
+            self.last_failure = Some(FailureNote {
+                id: note,
+                label: p.label.clone(),
+                error: err.clone(),
+                at: now,
+            });
+        } else if self.last_failure.as_ref().is_some_and(|f| f.id == note) {
+            self.last_failure = None;
+        }
+
         if p.is_final() {
             if let Some(old) = self.by_job.remove(&job) {
                 self.by_note.remove(&old);
             }
-            if let State::Failed(ref err) = p.state {
-                self.last_failure = Some(FailureNote {
-                    id: note,
-                    label: p.label.clone(),
-                    error: err.clone(),
-                    at: now,
-                });
-            } else if self.last_failure.as_ref().is_some_and(|f| f.id == note) {
-                self.last_failure = None;
-            }
         } else {
-            if self.last_failure.as_ref().is_some_and(|f| f.id == note) {
-                self.last_failure = None;
-            }
             if let Some(old) = self.by_job.insert(job, note) {
                 if old != note {
                     self.by_note.remove(&old);
